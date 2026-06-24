@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#0f0c29"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Sommeil"/>
+<title>Suivi du Sommeil</title>
+<style>*{box-sizing:border-box;margin:0;padding:0}body{background:#0f0c29;font-family:'Inter',system-ui,sans-serif;color:#e2e8f0;min-height:100vh;padding-bottom:40px}</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+const S = {
+  lbl: {display:"block",fontSize:11,fontWeight:600,color:"#94a3b8",marginBottom:5,textTransform:"uppercase",letterSpacing:"0.05em"},
+  inp: {width:"100%",padding:"9px 12px",borderRadius:10,border:"1px solid rgba(255,255,255,0.12)",background:"rgba(255,255,255,0.06)",color:"#e2e8f0",fontSize:14,marginBottom:12,boxSizing:"border-box",outline:"none",colorScheme:"dark"},
+  btnPrimary: {padding:"13px",borderRadius:14,border:"none",cursor:"pointer",fontSize:14,fontWeight:700,background:"linear-gradient(135deg,#7c3aed,#3b82f6)",color:"#fff",transition:"all 0.3s",boxShadow:"0 4px 20px rgba(124,58,237,0.4)"},
+  btnSec: {padding:"10px 16px",borderRadius:12,border:"1px solid rgba(255,255,255,0.12)",cursor:"pointer",fontSize:13,fontWeight:600,background:"rgba(255,255,255,0.06)",color:"#94a3b8"},
+  navBtn: {background:"rgba(255,255,255,0.07)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:10,color:"#94a3b8",cursor:"pointer",fontSize:18,padding:"4px 12px"},
+  card: {background:"rgba(255,255,255,0.04)",borderRadius:20,padding:22,border:"1px solid rgba(255,255,255,0.09)"},
+};
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+const KEY = "slp_v2";
+const loadStore = () => { try { return JSON.parse(localStorage.getItem(KEY))||{}; } catch { return {}; } };
+const saveStore = (d) => { try { localStorage.setItem(KEY,JSON.stringify(d)); } catch {} };
+const fmtDur  = (m) => { const h=Math.floor(m/60),r=m%60; return r?`${h}h${String(r).padStart(2,"0")}`:`${h}h`; };
+const parseT  = (t) => { const [h,m]=t.split(":").map(Number); return h*60+m; };
+const calcDur = (b,w) => { let bm=parseT(b),wm=parseT(w); if(wm<=bm)wm+=1440; return wm-bm; };
+const todayStr= () => new Date().toISOString().slice(0,10);
+const moonIcon= (d) => d>=480?"🌕":d>=420?"🌔":d>=360?"🌓":"🌒";
+const qColor  = (q) => q>=4?"#6ee7b7":q>=3?"#fcd34d":"#fca5a5";
+const moodEmoji=(m)=>({"fresh":"😄","normal":"😐","tired":"😴","exhausted":"💀"})[m]||"😐";
+const moodLabel=(m)=>({"fresh":"Frais·che","normal":"Normal","tired":"Fatigué·e","exhausted":"Épuisé·e"})[m]||"";
+const emptyF  = () => ({caffeine:false,alcohol:false,sport:false,screens:false,stress:false});
+
+const exportCSV = (entries) => {
+  const h = "Date,Coucher,Lever,Durée(min),Qualité,Humeur,Caféine,Alcool,Sport,Écrans,Stress,Notes";
+  const rows = entries.map(e=>[e.date,e.bedtime,e.wakeup,e.duration,e.quality,e.mood||"",
+    e.factors?.caffeine?1:0,e.factors?.alcohol?1:0,e.factors?.sport?1:0,
+    e.factors?.screens?1:0,e.factors?.stress?1:0,`"${(e.notes||"").replace(/"/g,'""')}"`].join(","));
+  const blob=new Blob([[h,...rows].join("\n")],{type:"text/csv"});
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
+  a.download=`sommeil_${todayStr()}.csv`; a.click();
+};
+
+// ── Breathing ────────────────────────────────────────────────────────────────
+const PATTERNS=[
+  {name:"4-7-8",label:"Relaxation profonde",phases:[{n:"Inspirez",d:4},{n:"Retenez",d:7},{n:"Expirez",d:8}],cycles:4},
+  {name:"Cohérence cardiaque",label:"5 min · 6 respirations/min",phases:[{n:"Inspirez",d:5},{n:"Expirez",d:5}],cycles:15},
+  {name:"Box breathing",label:"Anti-stress militaire",phases:[{n:"Inspirez",d:4},{n:"Retenez",d:4},{n:"Expirez",d:4},{n:"Retenez",d:4}],cycles:6},
+];
+
+function RelaxTab() {
+  const [pi,setPi]=useState(0);
+  const [active,setActive]=useState(false);
+  const [phi,setPhi]=useState(0);
+  const [cycle,setCycle]=useState(0);
+  const [tl,setTl]=useState(PATTERNS[0].phases[0].d);
+  const [done,setDone]=useState(false);
+  const ref=useRef(null);
+  const pat=PATTERNS[pi];
+
+  const stop=useCallback(()=>{
+    clearInterval(ref.current);
+    setActive(false);setPhi(0);setCycle(0);setDone(false);
+    setTl(PATTERNS[pi].phases[0].d);
+  },[pi]);
+
+  useEffect(()=>{ stop(); },[pi]);
+
+  useEffect(()=>{
+    if(!active)return;
+    ref.current=setInterval(()=>{
+      setTl(prev=>{
+        if(prev>1)return prev-1;
+        setPhi(p=>{
+          const np=(p+1)%pat.phases.length;
+          if(np===0){
+            setCycle(c=>{ const nc=c+1; if(nc>=pat.cycles){clearInterval(ref.current);setActive(false);setDone(true);return 0;} return nc; });
+          }
+          setTl(pat.phases[np].d);
+          return np;
+        });
+        return pat.phases[phi].d;
+      });
+    },1000);
+    return()=>clearInterval(ref.current);
+  },[active,phi,pat]);
+
+  const r=54,circ=2*Math.PI*r;
+  const prog=active?(pat.phases[phi].d-tl)/pat.phases[phi].d:0;
+
+  return (
+    <div>
+      <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:24}}>
+        {PATTERNS.map((p,i)=>(
+          <button key={i} onClick={()=>setPi(i)} style={{padding:"12px 16px",borderRadius:14,border:"none",cursor:"pointer",textAlign:"left",background:pi===i?"rgba(124,58,237,0.25)":"rgba(255,255,255,0.05)",borderLeft:pi===i?"3px solid #a78bfa":"3px solid transparent",color:"#e2e8f0"}}>
+            <div style={{fontWeight:600,fontSize:14}}>{p.name}</div>
+            <div style={{fontSize:12,color:"#94a3b8",marginTop:2}}>{p.label}</div>
+          </button>
+        ))}
+      </div>
+      <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:20}}>
+        <div style={{position:"relative",width:140,height:140}}>
+          <svg width={140} height={140} style={{transform:"rotate(-90deg)"}}>
+            <circle cx={70} cy={70} r={r} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth={8}/>
+            <circle cx={70} cy={70} r={r} fill="none" stroke={active?"#a78bfa":"rgba(167,139,250,0.3)"} strokeWidth={8}
+              strokeDasharray={circ} strokeDashoffset={circ*(1-prog)} strokeLinecap="round" style={{transition:"stroke-dashoffset 0.9s linear"}}/>
+          </svg>
+          <div style={{position:"absolute",inset:0,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center"}}>
+            {done?<div style={{fontSize:32}}>✅</div>:<>
+              <div style={{fontSize:28,fontWeight:700,color:"#a78bfa"}}>{tl}</div>
+              <div style={{fontSize:11,color:"#94a3b8",textAlign:"center",maxWidth:80}}>{active?pat.phases[phi].n:"Prêt·e"}</div>
+            </>}
+          </div>
+        </div>
+        {active&&<div style={{fontSize:12,color:"#64748b"}}>Cycle {cycle+1}/{pat.cycles} · Phase {phi+1}/{pat.phases.length}</div>}
+        {done
+          ?<div style={{textAlign:"center"}}><div style={{fontSize:16,color:"#6ee7b7",fontWeight:600,marginBottom:8}}>Exercice terminé 🌙</div><button onClick={stop} style={S.btnSec}>Recommencer</button></div>
+          :active
+            ?<button onClick={stop} style={{...S.btnPrimary,background:"rgba(239,68,68,0.3)",boxShadow:"none"}}>Arrêter</button>
+            :<button onClick={()=>{setActive(true);setPhi(0);setCycle(0);setDone(false);setTl(pat.phases[0].d);}} style={S.btnPrimary}>Commencer</button>
+        }
+      </div>
+    </div>
+  );
+}
+
+// ── Heatmap ──────────────────────────────────────────────────────────────────
+function HeatmapTab({entries}) {
+  const now=new Date();
+  const [vm,setVm]=useState(now.getMonth());
+  const [vy,setVy]=useState(now.getFullYear());
+  const [tip,setTip]=useState(null);
+  const mNames=["Jan","Fév","Mar","Avr","Mai","Juin","Juil","Aoû","Sep","Oct","Nov","Déc"];
+  const dim=new Date(vy,vm+1,0).getDate();
+  const fd=(new Date(vy,vm,1).getDay()+6)%7;
+  const map={};entries.forEach(e=>{map[e.date]=e;});
+  const dc=(e)=>{if(!e)return"rgba(255,255,255,0.04)";if(e.quality>=4)return"rgba(110,231,183,0.7)";if(e.quality>=3)return"rgba(252,211,77,0.6)";return"rgba(252,165,165,0.6)";};
+  const prev=()=>{if(vm===0){setVm(11);setVy(y=>y-1);}else setVm(m=>m-1);};
+  const next=()=>{if(vm===11){setVm(0);setVy(y=>y+1);}else setVm(m=>m+1);};
+  const cells=[];
+  for(let i=0;i<fd;i++)cells.push(null);
+  for(let d=1;d<=dim;d++){const ds=`${vy}-${String(vm+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;cells.push({d,ds,entry:map[ds]});}
+  return (
+    <div>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:20}}>
+        <button onClick={prev} style={S.navBtn}>‹</button>
+        <span style={{fontWeight:600,fontSize:16,color:"#c4b5fd"}}>{mNames[vm]} {vy}</span>
+        <button onClick={next} style={S.navBtn}>›</button>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:4,marginBottom:4}}>
+        {["L","M","M","J","V","S","D"].map((d,i)=><div key={i} style={{textAlign:"center",fontSize:11,color:"#475569"}}>{d}</div>)}
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:4}}>
+        {cells.map((cell,i)=>(
+          <div key={i} onClick={()=>cell?.entry&&setTip(tip?.ds===cell.ds?null:cell)}
+            style={{aspectRatio:"1",borderRadius:8,background:cell?dc(cell.entry):"transparent",border:cell?.ds===todayStr()?"2px solid #a78bfa":"1px solid rgba(255,255,255,0.06)",cursor:cell?.entry?"pointer":"default",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,color:cell?.entry?"#fff":"#334155",fontWeight:cell?.entry?600:400}}>
+            {cell?.d}
+          </div>
+        ))}
+      </div>
+      {tip?.entry&&(
+        <div style={{marginTop:16,background:"rgba(124,58,237,0.15)",border:"1px solid rgba(124,58,237,0.3)",borderRadius:14,padding:"12px 16px"}}>
+          <div style={{fontWeight:600,marginBottom:6,color:"#c4b5fd"}}>{tip.ds}</div>
+          <div style={{display:"flex",gap:16,fontSize:13,color:"#94a3b8"}}>
+            <span>{moonIcon(tip.entry.duration)} {fmtDur(tip.entry.duration)}</span>
+            <span>{"⭐".repeat(tip.entry.quality)}</span>
+            {tip.entry.mood&&<span>{moodEmoji(tip.entry.mood)} {moodLabel(tip.entry.mood)}</span>}
+          </div>
+          {tip.entry.notes&&<div style={{fontSize:12,color:"#64748b",marginTop:4,fontStyle:"italic"}}>"{tip.entry.notes}"</div>}
+        </div>
+      )}
+      <div style={{display:"flex",gap:12,marginTop:16,justifyContent:"center",flexWrap:"wrap"}}>
+        {[["rgba(110,231,183,0.7)","Bonne (4-5★)"],["rgba(252,211,77,0.6)","Moyenne (3★)"],["rgba(252,165,165,0.6)","Difficile (1-2★)"]].map(([c,l])=>(
+          <div key={c} style={{display:"flex",alignItems:"center",gap:5,fontSize:11,color:"#64748b"}}>
+            <div style={{width:12,height:12,borderRadius:3,background:c}}/>{l}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+function StatsTab({entries,goal}) {
+  if(!entries.length)return<div style={{textAlign:"center",color:"#64748b",padding:40}}><div style={{fontSize:48,marginBottom:12}}>📊</div><p>Enregistrez quelques nuits pour voir vos statistiques.</p></div>;
+  const r14=entries.slice(0,14);
+  const avgDur=Math.round(r14.reduce((s,e)=>s+e.duration,0)/r14.length);
+  const avgQ=(r14.reduce((s,e)=>s+e.quality,0)/r14.length).toFixed(1);
+  const l7=entries.slice(0,7),p7=entries.slice(7,14);
+  const avgL7=l7.length?Math.round(l7.reduce((s,e)=>s+e.duration,0)/l7.length):0;
+  const avgP7=p7.length?Math.round(p7.reduce((s,e)=>s+e.duration,0)/p7.length):0;
+  const trend=avgL7-avgP7;
+  const gm=goal*60;
+  const bm=r14.map(e=>parseT(e.bedtime));
+  const ab=bm.reduce((s,v)=>s+v,0)/bm.length;
+  const std=Math.sqrt(bm.reduce((s,v)=>s+(v-ab)**2,0)/bm.length);
+  const reg=Math.max(0,Math.round(100-std));
+  const FL=["caffeine","alcohol","sport","screens","stress"];
+  const FN={caffeine:"☕ Caféine",alcohol:"🍷 Alcool",sport:"🏃 Sport",screens:"📱 Écrans",stress:"😰 Stress"};
+  const corr=FL.map(f=>{
+    const wf=entries.filter(e=>e.factors?.[f]);
+    const wo=entries.filter(e=>!e.factors?.[f]);
+    if(!wf.length||!wo.length)return null;
+    return{f,label:FN[f],diff:wf.reduce((s,e)=>s+e.quality,0)/wf.length - wo.reduce((s,e)=>s+e.quality,0)/wo.length,wf:wf.length};
+  }).filter(Boolean).sort((a,b)=>Math.abs(b.diff)-Math.abs(a.diff));
+  const c7=[...entries].slice(0,7).reverse();
+  const mx=Math.max(...c7.map(e=>e.duration),gm,480);
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:14}}>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+        {[{icon:"⏱️",val:fmtDur(avgDur),label:"Durée moyenne",sub:"14 nuits"},{icon:"⭐",val:`${avgQ}/5`,label:"Qualité moyenne",sub:"14 nuits"},{icon:"🎯",val:`${Math.round((avgDur/gm)*100)}%`,label:"Objectif atteint",sub:`Cible : ${fmtDur(gm)}`},{icon:"📅",val:`${reg}%`,label:"Régularité",sub:std<30?"Très stable":std<60?"Stable":"Irrégulier"}].map((k,i)=>(
+          <div key={i} style={{background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.08)",borderRadius:16,padding:14}}>
+            <div style={{fontSize:20}}>{k.icon}</div>
+            <div style={{fontSize:22,fontWeight:700,color:"#a78bfa",marginTop:4}}>{k.val}</div>
+            <div style={{fontSize:12,color:"#94a3b8",marginTop:2}}>{k.label}</div>
+            <div style={{fontSize:11,color:"#475569"}}>{k.sub}</div>
+          </div>
+        ))}
+      </div>
+      {p7.length>0&&(
+        <div style={{background:"rgba(255,255,255,0.04)",borderRadius:14,padding:"12px 16px",display:"flex",alignItems:"center",gap:12}}>
+          <div style={{fontSize:28}}>{trend>0?"📈":trend<0?"📉":"➡️"}</div>
+          <div>
+            <div style={{fontSize:14,fontWeight:600,color:trend>0?"#6ee7b7":trend<0?"#fca5a5":"#94a3b8"}}>
+              {trend>0?`+${fmtDur(trend)}`:trend<0?`-${fmtDur(Math.abs(trend))}`:"Stable"} vs semaine précédente
+            </div>
+            <div style={{fontSize:12,color:"#64748b"}}>Cette semaine : {fmtDur(avgL7)} · Précédente : {fmtDur(avgP7)}</div>
+          </div>
+        </div>
+      )}
+      {c7.length>1&&(
+        <div style={{background:"rgba(255,255,255,0.04)",borderRadius:16,padding:16}}>
+          <div style={{fontSize:13,color:"#c4b5fd",fontWeight:600,marginBottom:14}}>📈 7 dernières nuits</div>
+          <div style={{position:"relative",height:110}}>
+            <div style={{position:"absolute",left:0,right:0,top:`${Math.round((1-gm/mx)*100)}%`,borderTop:"1.5px dashed rgba(167,139,250,0.5)",zIndex:2}}>
+              <span style={{position:"absolute",right:0,top:-14,fontSize:9,color:"#7c3aed"}}>objectif</span>
+            </div>
+            <div style={{display:"flex",alignItems:"flex-end",gap:6,height:"100%",position:"relative",zIndex:1}}>
+              {c7.map((e,i)=>{const h=Math.round((e.duration/mx)*100),ok=e.duration>=gm*0.9;return(
+                <div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:3}}>
+                  <div style={{fontSize:9,color:"#64748b"}}>{fmtDur(e.duration)}</div>
+                  <div style={{width:"100%",height:`${h}%`,borderRadius:"6px 6px 0 0",background:ok?"linear-gradient(180deg,#6ee7b7,#10b981)":"linear-gradient(180deg,#a78bfa,#7c3aed)"}}/>
+                  <div style={{fontSize:9,color:"#475569"}}>{e.date.slice(5)}</div>
+                </div>
+              );})}
+            </div>
+          </div>
+          <div style={{display:"flex",gap:12,marginTop:8,fontSize:11,color:"#475569"}}><span>🟢 objectif</span><span>🟣 en dessous</span></div>
+        </div>
+      )}
+      {corr.length>0&&(
+        <div style={{background:"rgba(255,255,255,0.04)",borderRadius:16,padding:16}}>
+          <div style={{fontSize:13,color:"#c4b5fd",fontWeight:600,marginBottom:12}}>🔬 Impact sur votre qualité</div>
+          {corr.map(c=>(
+            <div key={c.f} style={{marginBottom:10}}>
+              <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:4}}>
+                <span style={{color:"#94a3b8"}}>{c.label}</span>
+                <span style={{color:c.diff<0?"#fca5a5":c.diff>0?"#6ee7b7":"#64748b",fontWeight:600}}>{c.diff>0?"+":""}{c.diff.toFixed(1)} ★ ({c.wf} nuits)</span>
+              </div>
+              <div style={{height:4,background:"rgba(255,255,255,0.07)",borderRadius:2,overflow:"hidden"}}>
+                <div style={{height:"100%",width:`${Math.min(Math.abs(c.diff)/2*100,100)}%`,background:c.diff<-0.3?"#fca5a5":c.diff>0.3?"#6ee7b7":"#fcd34d",borderRadius:2}}/>
+              </div>
+            </div>
+          ))}
+          <div style={{fontSize:11,color:"#475569",marginTop:8}}>Comparaison avec / sans ce facteur.</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+const TABS=[{id:"log",icon:"🛏️",label:"Saisie"},{id:"stats",icon:"📊",label:"Stats"},{id:"heatmap",icon:"🗓️",label:"Agenda"},{id:"relax",icon:"🌬️",label:"Relaxation"}];
+const FDEF=[{k:"caffeine",icon:"☕",label:"Caféine"},{k:"alcohol",icon:"🍷",label:"Alcool"},{k:"sport",icon:"🏃",label:"Sport"},{k:"screens",icon:"📱",label:"Écrans"},{k:"stress",icon:"😰",label:"Stress"}];
+
+function App() {
+  const [store,setStore]=useState(()=>{const d=loadStore();return{entries:d.entries||[],goal:d.goal||7.5,targetBed:d.targetBed||"23:00"};});
+  const {entries,goal}=store;
+  const upd=(p)=>setStore(prev=>{const n={...prev,...p};saveStore(n);return n;});
+  const updE=(fn)=>upd({entries:fn(entries)});
+  const [tab,setTab]=useState("log");
+  const [showS,setShowS]=useState(false);
+  const [saved,setSaved]=useState(false);
+
+  // ── Quick bedtime note ──────────────────────────────────────────────────────
+  const [quickBed,setQuickBed]=useState(()=>{ try{return localStorage.getItem("slp_quickbed")||"";}catch{return"";} });
+  const [quickOpen,setQuickOpen]=useState(false);
+  const [quickSaved,setQuickSaved]=useState(false);
+  const saveQuickBed=(t)=>{
+    setQuickBed(t);
+    try{localStorage.setItem("slp_quickbed",t);}catch{}
+    setQuickSaved(true); setTimeout(()=>setQuickSaved(false),1500);
+  };
+  const clearQuickBed=()=>{ setQuickBed(""); try{localStorage.removeItem("slp_quickbed");}catch{}; };
+
+  // ── Form — pré-rempli avec heure de coucher notée si dispo ─────────────────
+  const [form,setForm]=useState(()=>{
+    const saved=localStorage.getItem("slp_quickbed")||"";
+    return {date:todayStr(),bedtime:saved||"23:00",wakeup:"07:00",quality:3,mood:"normal",notes:"",factors:emptyF()};
+  });
+  const setF=(k,v)=>setForm(f=>({...f,[k]:v}));
+  const togF=(k)=>setForm(f=>({...f,factors:{...f.factors,[k]:!f.factors[k]}}));
+  const dur=calcDur(form.bedtime,form.wakeup);
+  const idealW=()=>{ const b=parseT(form.bedtime); return[6,7.5,9].map(h=>{const w=(b+h*60)%1440;return`${String(Math.floor(w/60)).padStart(2,"0")}:${String(w%60).padStart(2,"0")}`;});};
+  const handleSave=()=>{
+    const e={...form,id:Date.now(),duration:dur};
+    updE(prev=>[e,...prev.filter(x=>x.date!==form.date)].sort((a,b)=>b.date.localeCompare(a.date)));
+    setSaved(true); setTimeout(()=>setSaved(false),2000);
+    setForm(f=>({...f,notes:"",factors:emptyF()}));
+    clearQuickBed();
+    setTab("stats");
+  };
+  return (
+    <div style={{paddingBottom:80}}>
+      {/* Header */}
+      <div style={{textAlign:"center",padding:"28px 20px 16px",position:"relative"}}>
+        <button onClick={()=>setShowS(s=>!s)} style={{position:"absolute",right:16,top:28,background:"none",border:"none",cursor:"pointer",fontSize:20,color:"#64748b"}}>⚙️</button>
+        <div style={{fontSize:36,marginBottom:4}}>🌙</div>
+        <h1 style={{margin:0,fontSize:24,fontWeight:700,letterSpacing:"-0.5px",background:"linear-gradient(90deg,#a78bfa,#60a5fa)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"}}>Suivi du Sommeil</h1>
+      </div>
+
+      {/* Settings */}
+      {showS&&(
+        <div style={{maxWidth:480,margin:"0 auto 16px",padding:"0 16px"}}>
+          <div style={{background:"rgba(255,255,255,0.07)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:16,padding:16}}>
+            <h3 style={{margin:"0 0 14px",fontSize:14,color:"#c4b5fd"}}>⚙️ Paramètres</h3>
+            <label style={S.lbl}>Objectif : <b style={{color:"#a78bfa"}}>{goal}h</b></label>
+            <input type="range" min={5} max={10} step={0.5} value={goal} onChange={e=>upd({goal:parseFloat(e.target.value)})} style={{width:"100%",marginBottom:12,accentColor:"#7c3aed"}}/>
+            <button onClick={()=>exportCSV(entries)} style={{...S.btnSec,width:"100%"}}>📥 Exporter en CSV</button>
+          </div>
+        </div>
+      )}
+
+      {/* Tabs */}
+      <div style={{display:"flex",justifyContent:"center",gap:6,padding:"0 16px 20px",flexWrap:"wrap"}}>
+        {TABS.map(t=>(
+          <button key={t.id} onClick={()=>setTab(t.id)} style={{padding:"7px 14px",borderRadius:20,border:"none",cursor:"pointer",fontSize:12,fontWeight:600,background:tab===t.id?"linear-gradient(135deg,#7c3aed,#3b82f6)":"rgba(255,255,255,0.07)",color:tab===t.id?"#fff":"#94a3b8",boxShadow:tab===t.id?"0 2px 12px rgba(124,58,237,0.4)":"none"}}>{t.icon} {t.label}</button>
+        ))}
+      </div>
+
+      <div style={{maxWidth:480,margin:"0 auto",padding:"0 16px"}}>
+
+        {tab==="log"&&(
+          <>
+          <div style={S.card}>
+            <h2 style={{margin:"0 0 18px",fontSize:16,fontWeight:600,color:"#c4b5fd"}}>🛏️ Enregistrer ma nuit</h2>
+            <label style={S.lbl}>Date</label>
+            <input type="date" value={form.date} onChange={e=>setF("date",e.target.value)} style={S.inp}/>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+              <div><label style={S.lbl}>Coucher 🌙</label><input type="time" value={form.bedtime} onChange={e=>setF("bedtime",e.target.value)} style={S.inp}/></div>
+              <div><label style={S.lbl}>Lever ☀️</label><input type="time" value={form.wakeup} onChange={e=>setF("wakeup",e.target.value)} style={S.inp}/></div>
+            </div>
+            <div style={{marginBottom:14}}>
+              <label style={S.lbl}>Réveil idéal (cycles 1h30)</label>
+              <div style={{display:"flex",gap:6}}>
+                {idealW().map((t,i)=>(
+                  <button key={i} onClick={()=>setF("wakeup",t)} style={{flex:1,padding:"7px 0",borderRadius:10,border:form.wakeup===t?"1px solid #a78bfa":"1px solid rgba(167,139,250,0.3)",background:form.wakeup===t?"rgba(124,58,237,0.3)":"rgba(255,255,255,0.04)",color:"#a78bfa",cursor:"pointer",fontSize:13,fontWeight:600}}>{t}</button>
+                ))}
+              </div>
+            </div>
+            <div style={{background:"rgba(124,58,237,0.12)",border:"1px solid rgba(124,58,237,0.25)",borderRadius:12,padding:"10px 14px",marginBottom:14,display:"flex",alignItems:"center",gap:12}}>
+              <span style={{fontSize:26}}>{moonIcon(dur)}</span>
+              <div style={{flex:1}}>
+                <div style={{fontSize:22,fontWeight:700,color:"#a78bfa"}}>{fmtDur(dur)}</div>
+                <div style={{fontSize:11,color:"#64748b"}}>Objectif : {goal}h</div>
+              </div>
+              <div style={{textAlign:"right"}}>
+                <div style={{fontSize:18,fontWeight:700,color:dur>=goal*60*0.9?"#6ee7b7":"#fca5a5"}}>{dur>=goal*60?"✅":dur>=goal*60*0.9?"🟡":"⚠️"}</div>
+                <div style={{fontSize:10,color:"#64748b"}}>{dur>=goal*60?"Objectif atteint":`-${fmtDur(Math.max(0,goal*60-dur))}`}</div>
+              </div>
+            </div>
+            <label style={S.lbl}>Humeur au réveil</label>
+            <div style={{display:"flex",gap:6,marginBottom:14}}>
+              {[["fresh","😄","Frais·che"],["normal","😐","Normal"],["tired","😴","Fatigué·e"],["exhausted","💀","Épuisé·e"]].map(([v,e,l])=>(
+                <button key={v} onClick={()=>setF("mood",v)} style={{flex:1,padding:"8px 4px",borderRadius:10,border:"none",cursor:"pointer",background:form.mood===v?"rgba(124,58,237,0.3)":"rgba(255,255,255,0.05)",fontSize:20,display:"flex",flexDirection:"column",alignItems:"center",gap:2,boxShadow:form.mood===v?"0 0 0 1.5px #a78bfa":"none"}}>
+                  <span>{e}</span><span style={{fontSize:9,color:"#94a3b8"}}>{l}</span>
+                </button>
+              ))}
+            </div>
+            <label style={S.lbl}>Qualité du sommeil</label>
+            <div style={{display:"flex",gap:6,marginBottom:6}}>
+              {[1,2,3,4,5].map(q=>(
+                <button key={q} onClick={()=>setF("quality",q)} style={{flex:1,padding:"10px 0",borderRadius:10,border:"none",cursor:"pointer",fontSize:15,background:form.quality===q?`${qColor(q)}22`:"rgba(255,255,255,0.04)",boxShadow:form.quality===q?`0 0 0 1.5px ${qColor(q)}`:"0 0 0 1px rgba(255,255,255,0.08)"}}>{"⭐".repeat(q)}</button>
+              ))}
+            </div>
+            <div style={{textAlign:"center",color:qColor(form.quality),fontSize:12,marginBottom:14}}>{["","Mauvais 😴","Passable 😑","Moyen 🙂","Bon 😊","Excellent 🌟"][form.quality]}</div>
+            <label style={S.lbl}>Facteurs de la soirée</label>
+            <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:14}}>
+              {FDEF.map(({k,icon,label})=>(
+                <button key={k} onClick={()=>togF(k)} style={{padding:"7px 12px",borderRadius:20,border:"none",cursor:"pointer",fontSize:12,background:form.factors[k]?"rgba(124,58,237,0.3)":"rgba(255,255,255,0.05)",color:form.factors[k]?"#c4b5fd":"#64748b",boxShadow:form.factors[k]?"0 0 0 1px #7c3aed":"none",fontWeight:form.factors[k]?600:400}}>{icon} {label}</button>
+              ))}
+            </div>
+            <label style={S.lbl}>Notes</label>
+            <textarea value={form.notes} onChange={e=>setF("notes",e.target.value)} placeholder="Réveils, dîner tardif, stress…" rows={2} style={{...S.inp,resize:"none",lineHeight:1.5}}/>
+            <button onClick={handleSave} style={{...S.btnPrimary,width:"100%",marginTop:4,background:saved?"linear-gradient(135deg,#059669,#10b981)":"linear-gradient(135deg,#7c3aed,#3b82f6)"}}>
+              {saved?"✅ Enregistré !":"Enregistrer ma nuit"}
+            </button>
+          </div>
+          {entries.length>0&&(
+            <div style={{marginTop:16}}>
+              <div style={{fontSize:13,color:"#64748b",fontWeight:600,marginBottom:10}}>Historique récent</div>
+              {entries.slice(0,5).map(e=>(
+                <div key={e.id} style={{background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.07)",borderRadius:14,padding:"11px 14px",marginBottom:8,display:"flex",alignItems:"center",gap:12}}>
+                  <span style={{fontSize:22}}>{moonIcon(e.duration)}</span>
+                  <div style={{flex:1}}>
+                    <div style={{display:"flex",justifyContent:"space-between"}}><span style={{fontSize:13,fontWeight:600}}>{e.date}</span><span style={{color:"#a78bfa",fontWeight:700,fontSize:14}}>{fmtDur(e.duration)}</span></div>
+                    <div style={{fontSize:11,color:"#64748b",marginTop:2}}>{e.bedtime}→{e.wakeup} · {"⭐".repeat(e.quality)} · {moodEmoji(e.mood||"normal")}</div>
+                  </div>
+                  <button onClick={()=>updE(p=>p.filter(x=>x.id!==e.id))} style={{background:"none",border:"none",cursor:"pointer",color:"#f87171",opacity:.4,fontSize:14,padding:4}}>🗑️</button>
+                </div>
+              ))}
+            </div>
+          )}
+          </>
+        )}
+        {tab==="stats"&&<StatsTab entries={entries} goal={goal}/>}
+        {tab==="heatmap"&&<HeatmapTab entries={entries}/>}
+        {tab==="relax"&&<div style={S.card}><h2 style={{margin:"0 0 18px",fontSize:16,fontWeight:600,color:"#c4b5fd"}}>🌬️ Exercice de respiration</h2><RelaxTab/></div>}
+      </div>
+
+      {/* ── Floating quick bedtime bar ── */}
+      <div style={{position:"fixed",bottom:0,left:0,right:0,zIndex:100,padding:"0 0 env(safe-area-inset-bottom,0)"}}>
+        {/* Collapsed bar */}
+        {!quickOpen&&(
+          <div onClick={()=>setQuickOpen(true)} style={{
+            margin:"0 16px 12px",borderRadius:16,
+            background: quickBed ? "rgba(124,58,237,0.85)" : "rgba(15,12,41,0.92)",
+            border: quickBed ? "1px solid #a78bfa" : "1px solid rgba(255,255,255,0.12)",
+            backdropFilter:"blur(12px)",
+            padding:"12px 16px",display:"flex",alignItems:"center",gap:10,cursor:"pointer",
+            boxShadow:"0 -2px 20px rgba(0,0,0,0.4)"
+          }}>
+            <span style={{fontSize:20}}>🌙</span>
+            <div style={{flex:1}}>
+              <div style={{fontSize:13,fontWeight:600,color: quickBed?"#fff":"#94a3b8"}}>
+                {quickBed ? `Coucher noté : ${quickBed}` : "Noter mon heure de coucher"}
+              </div>
+              <div style={{fontSize:11,color: quickBed?"rgba(255,255,255,0.6)":"#475569"}}>
+                {quickBed ? "Pré-rempli demain matin → tap pour modifier" : "Tap pour noter maintenant"}
+              </div>
+            </div>
+            {quickBed && <span style={{fontSize:16}}>✅</span>}
+          </div>
+        )}
+
+        {/* Expanded panel */}
+        {quickOpen&&(
+          <div style={{
+            margin:"0 16px 12px",borderRadius:16,
+            background:"rgba(15,12,41,0.96)",
+            border:"1px solid rgba(167,139,250,0.4)",
+            backdropFilter:"blur(16px)",
+            padding:"16px",
+            boxShadow:"0 -4px 30px rgba(124,58,237,0.3)"
+          }}>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}}>
+              <div style={{fontSize:14,fontWeight:600,color:"#c4b5fd"}}>🌙 À quelle heure vous couchez-vous ?</div>
+              <button onClick={()=>setQuickOpen(false)} style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:18,padding:4}}>✕</button>
+            </div>
+            <div style={{display:"flex",gap:8,alignItems:"center"}}>
+              <input type="time" value={quickBed||new Date().toTimeString().slice(0,5)}
+                onChange={e=>setQuickBed(e.target.value)}
+                style={{...S.inp,marginBottom:0,flex:1,fontSize:22,fontWeight:700,textAlign:"center",color:"#a78bfa"}}/>
+              <button onClick={()=>{saveQuickBed(quickBed||new Date().toTimeString().slice(0,5));setQuickOpen(false);setF("bedtime",quickBed||new Date().toTimeString().slice(0,5));}} style={{
+                ...S.btnPrimary,padding:"10px 16px",whiteSpace:"nowrap",
+                background:quickSaved?"linear-gradient(135deg,#059669,#10b981)":"linear-gradient(135deg,#7c3aed,#3b82f6)"
+              }}>
+                {quickSaved?"✅ Noté !":"Enregistrer"}
+              </button>
+            </div>
+            {/* Quick presets */}
+            <div style={{display:"flex",gap:6,marginTop:10}}>
+              {["22:00","22:30","23:00","23:30","00:00"].map(t=>(
+                <button key={t} onClick={()=>{setQuickBed(t);saveQuickBed(t);setQuickOpen(false);setF("bedtime",t);}} style={{
+                  flex:1,padding:"6px 0",borderRadius:8,border:"1px solid rgba(167,139,250,0.25)",
+                  background:"rgba(255,255,255,0.04)",color:"#94a3b8",cursor:"pointer",fontSize:11
+                }}>{t}</button>
+              ))}
+            </div>
+            <div style={{fontSize:11,color:"#475569",marginTop:10,textAlign:"center"}}>
+              Sera automatiquement pré-rempli demain matin dans le formulaire
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
